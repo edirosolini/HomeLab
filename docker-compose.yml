@@ -1,0 +1,448 @@
+name: home-router
+
+# -----------------------------------------------------------------------------
+# Home Router / Homelab stack
+# -----------------------------------------------------------------------------
+# Objetivo de este compose:
+# - ser legible y fácil de migrar a otro host con Docker + Docker Compose plugin
+# - minimizar hardcodes innecesarios
+# - centralizar variables repetidas
+# - dejar documentadas las partes delicadas de red/ruteo
+#
+# Recomendaciones de portabilidad:
+# 1) mantener todos los datos persistentes bajo ${DEFAULT_PATH}
+# 2) llevar junto a este archivo: router-final.env, OpenVPN/, WireGuard/, Pi-Hole/
+# 3) validar siempre con:
+#      docker compose --env-file router-final.env config
+# -----------------------------------------------------------------------------
+
+x-common-env: &common-env
+  TZ: ${TZ:-America/Argentina/Buenos_Aires}
+
+x-common-service: &common-service
+  restart: unless-stopped
+  # pull_policy: always
+  init: true
+
+x-cloudflare-dns: &cloudflare-dns
+  dns:
+    - 1.1.1.1
+    - 1.0.0.1
+
+services:
+  # ---------------------------------------------------------------------------
+  # Cloudflare DDNS
+  # Actualiza el A/AAAA del subdominio público apuntando a la IP actual.
+  # ---------------------------------------------------------------------------
+  cloudflare-ddns:
+    <<: [*common-service, *cloudflare-dns]
+    image: oznu/cloudflare-ddns
+    container_name: cloudflare-ddns
+    mem_limit: 1g
+    mem_reservation: 8m
+    environment:
+      <<: *common-env
+      API_KEY: ${TOKEN_CLOUDFLARE_DDNS}
+      SUBDOMAIN: ${SUBDOMAIN}
+      ZONE: ${DOMAIN}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- https://www.cloudflare.com >/dev/null 2>&1 || exit 1",
+        ]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+    networks:
+      - app-network
+
+  # ---------------------------------------------------------------------------
+  # CUPS
+  # Servidor de impresión. Requiere acceso a USB y dbus, por eso sigue con
+  # privileged:true. Se deja expuesto el puerto 631 en el host.
+  # ---------------------------------------------------------------------------
+  cups:
+    <<: [*common-service, *cloudflare-dns]
+    image: ydkn/cups
+    container_name: cups
+    privileged: true
+    mem_limit: 512m
+    mem_reservation: 32m
+    environment:
+      <<: *common-env
+      ADMIN_PASSWORD: ${DEFAULT_PASS}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    ports:
+      - "631:631"
+    volumes:
+      - /var/run/dbus:/var/run/dbus
+      - /dev/bus/usb:/dev/bus/usb
+      - ${DEFAULT_PATH}/CUPS:/etc/cups
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- http://localhost:631 >/dev/null 2>&1 || exit 1",
+        ]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+    networks:
+      - app-network
+
+  # ---------------------------------------------------------------------------
+  # Microsoft SQL Server
+  # Mantener sólo si realmente se usa en este host/router, porque es el servicio
+  # más pesado del stack y no forma parte del plano de red.
+  # ---------------------------------------------------------------------------
+  mssql:
+    <<: [*common-service, *cloudflare-dns]
+    image: mcr.microsoft.com/mssql/server
+    container_name: mssql
+    privileged: true
+    user: root
+    mem_limit: 4g
+    mem_reservation: 1g
+    environment:
+      <<: *common-env
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ${DEFAULT_PASS}
+      MSSQL_COLLATION: SQL_Latin1_General_CP1_CI_AI
+    ports:
+      - "1433:1433"
+    volumes:
+      - ${DEFAULT_PATH}/MsSQL:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "pidof sqlservr >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - app-network
+
+  # ---------------------------------------------------------------------------
+  # Portainer
+  # Interfaz de administración Docker. socket en modo read-only.
+  # ---------------------------------------------------------------------------
+  portainer:
+    <<: [*common-service, *cloudflare-dns]
+    image: portainer/portainer-ce
+    container_name: portainer
+    privileged: true
+    mem_limit: 512m
+    mem_reservation: 128m
+    environment:
+      <<: *common-env
+    ports:
+      - "9000:9000"
+    volumes:
+      - ${DEFAULT_PATH}/Portainer:/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - app-network
+
+  # ---------------------------------------------------------------------------
+  # Pi-hole
+  # Usa network_mode: host porque publica DNS/DHCP directamente sobre el host.
+  # ---------------------------------------------------------------------------
+  pi-hole:
+    <<: [*common-service, *cloudflare-dns]
+    image: pihole/pihole
+    container_name: pi-hole
+    network_mode: host
+    privileged: true
+    mem_limit: 1g
+    mem_reservation: 64m
+    environment:
+      <<: *common-env
+      FTLCONF_LOCAL_IPV4: ${HOST_LAN_IP}
+      FTLCONF_webserver_api_password: ${DEFAULT_PASS}
+      FTLCONF_dns_domain: lan
+      FTLCONF_dns_listeningMode: all
+      FTLCONF_dns_upstreams: 1.1.1.1;1.0.0.1
+      FTLCONF_dhcp_active: "true"
+      FTLCONF_dhcp_start: ${PIHOLE_DHCP_START}
+      FTLCONF_dhcp_end: ${PIHOLE_DHCP_END}
+      FTLCONF_dhcp_router: ${HOST_LAN_IP}
+      FTLCONF_dhcp_leaseTime: 6h
+      PIHOLE_UID: ${PUID:-1000}
+      PIHOLE_GID: ${PGID:-1000}
+    volumes:
+      - ${DEFAULT_PATH}/Pi-Hole/data:/etc/pihole
+      - ${DEFAULT_PATH}/Pi-Hole/dnsmasq.d:/etc/dnsmasq.d
+      - ${DEFAULT_PATH}/Pi-Hole/custom.hosts:/etc/pihole/custom.hosts
+
+  # ---------------------------------------------------------------------------
+  # WireGuard server
+  # Expone VPN remota contra el host. También usa network_mode: host.
+  # ---------------------------------------------------------------------------
+  wireguard:
+    <<: *common-service
+    image: lscr.io/linuxserver/wireguard:latest
+    container_name: wireguard
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    mem_limit: 512m
+    mem_reservation: 128m
+    environment:
+      <<: *common-env
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      SERVERURL: ${SUBDOMAIN}.${DOMAIN}
+      SERVERPORT: ${WG_SERVER_PORT}
+      PEERS: ${WG_PEERS}
+      PEERDNS: ${HOST_LAN_IP}
+      INTERNAL_SUBNET: ${WG_SUBNET_BASE}
+      ALLOWEDIPS: ${WG_ALLOWEDIPS}
+      PERSISTENTKEEPALIVE_PEERS: all
+    dns:
+      - ${HOST_LAN_IP}
+    volumes:
+      - /lib/modules:/lib/modules
+      - ${DEFAULT_PATH}/WireGuard:/config
+    depends_on:
+      vpn-policy-router:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # OpenVPN A
+  # Cliente liviano que crea tun-a. Instala dependencias al arrancar.
+  # Para máxima portabilidad se mantiene alpine, aunque un contenedor custom
+  # preconstruido sería más rápido y predecible.
+  # ---------------------------------------------------------------------------
+  ovpn-a:
+    <<: *common-service
+    image: alpine:3.20
+    container_name: ovpn-a
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *common-env
+    volumes:
+      - ${DEFAULT_PATH}/OpenVPN/a:/vpn
+    command: >
+      sh -ec "
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          apk add --no-cache openvpn iproute2 iptables && break
+          echo 'Reintentando apk...'
+          sleep 5
+        done
+        test -f /vpn/client.ovpn
+        cp /vpn/client.ovpn /tmp/client.ovpn
+        sed -i 's/^dev .*/dev tun-a/' /tmp/client.ovpn
+        grep -q '^route-nopull' /tmp/client.ovpn || echo 'route-nopull' >> /tmp/client.ovpn
+        exec openvpn --config /tmp/client.ovpn --script-security 2
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "ip link show tun-a >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # OpenVPN B
+  # Igual que ovpn-a, pero genera tun-b.
+  # ---------------------------------------------------------------------------
+  ovpn-b:
+    <<: *common-service
+    image: alpine:3.20
+    container_name: ovpn-b
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *common-env
+    volumes:
+      - ${DEFAULT_PATH}/OpenVPN/b:/vpn
+    command: >
+      sh -ec "
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          apk add --no-cache openvpn iproute2 iptables && break
+          echo 'Reintentando apk...'
+          sleep 5
+        done
+        test -f /vpn/client.ovpn
+        cp /vpn/client.ovpn /tmp/client.ovpn
+        sed -i 's/^dev .*/dev tun-b/' /tmp/client.ovpn
+        grep -q '^route-nopull' /tmp/client.ovpn || echo 'route-nopull' >> /tmp/client.ovpn
+        exec openvpn --config /tmp/client.ovpn --script-security 2
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "ip link show tun-b >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # Policy router
+  # Contenedor que toca rutas e iptables del host. Necesita host networking y
+  # privilegios elevados porque opera como plano de red del stack.
+  # ---------------------------------------------------------------------------
+  vpn-policy-router:
+    <<: *common-service
+    image: alpine:3.20
+    container_name: vpn-policy-router
+    network_mode: host
+    privileged: true
+    depends_on:
+      ovpn-a:
+        condition: service_started
+      ovpn-b:
+        condition: service_started
+    environment:
+      WG_SUBNET_CIDR: ${WG_SUBNET_CIDR}
+      OVPN_A_REMOTE_SUBNET: ${OVPN_A_REMOTE_SUBNET}
+      OVPN_B_REMOTE_SUBNET: ${OVPN_B_REMOTE_SUBNET}
+      LAN_SUBNET: ${LAN_SUBNET}
+      LAN_GW: ${LAN_GW}
+      HOST_LAN_IP: ${HOST_LAN_IP}
+      LAN_IFACE: ${LAN_IFACE}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          apk add --no-cache iproute2 iptables ip6tables iputils && break
+          echo 'Reintentando apk...'
+          sleep 5
+        done
+
+        # Forwarding IPv4 requerido para actuar como router.
+        sysctl -w net.ipv4.ip_forward=1
+        sysctl -w net.ipv4.conf.all.forwarding=1
+
+        # rp_filter se desactiva para evitar descartes por asymmetric routing.
+        sysctl -w net.ipv4.conf.all.rp_filter=0
+        sysctl -w net.ipv4.conf.default.rp_filter=0
+
+        # Desactivar IPv6 evita bypass del control parental y simplifica el stack.
+        sysctl -w net.ipv6.conf.all.disable_ipv6=1
+        sysctl -w net.ipv6.conf.default.disable_ipv6=1
+        sysctl -w net.ipv6.conf.all.forwarding=0
+        sysctl -w net.ipv6.conf.default.forwarding=0
+
+        [ -e /proc/sys/net/ipv4/conf/${LAN_IFACE}/rp_filter ] && echo 0 > /proc/sys/net/ipv4/conf/${LAN_IFACE}/rp_filter || true
+
+        until ip link show tun-a >/dev/null 2>&1; do
+          echo 'Esperando interfaz tun-a...'
+          sleep 2
+        done
+
+        until ip link show tun-b >/dev/null 2>&1; do
+          echo 'Esperando interfaz tun-b...'
+          sleep 2
+        done
+
+        [ -e /proc/sys/net/ipv4/conf/tun-a/rp_filter ] && echo 0 > /proc/sys/net/ipv4/conf/tun-a/rp_filter || true
+        [ -e /proc/sys/net/ipv4/conf/tun-b/rp_filter ] && echo 0 > /proc/sys/net/ipv4/conf/tun-b/rp_filter || true
+        [ -e /proc/sys/net/ipv4/conf/wg0/rp_filter ] && echo 0 > /proc/sys/net/ipv4/conf/wg0/rp_filter || true
+
+        # Ruta default: salida normal a Internet por la LAN del host.
+        ip route replace default via ${LAN_GW} dev ${LAN_IFACE}
+
+        # Rutas específicas a redes remotas por cada túnel.
+        ip route replace ${OVPN_A_REMOTE_SUBNET} dev tun-a
+        ip route replace ${OVPN_B_REMOTE_SUBNET} dev tun-b
+
+        # ---------------------------------------------------------------------
+        # LAN -> Internet
+        # ---------------------------------------------------------------------
+        iptables -C FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -o ${LAN_IFACE} -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -o ${LAN_IFACE} -j ACCEPT
+
+        iptables -C FORWARD -o ${LAN_IFACE} -d ${LAN_SUBNET} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -o ${LAN_IFACE} -d ${LAN_SUBNET} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+        iptables -t nat -C POSTROUTING -s ${LAN_SUBNET} -o ${LAN_IFACE} -j MASQUERADE 2>/dev/null || \
+          iptables -t nat -A POSTROUTING -s ${LAN_SUBNET} -o ${LAN_IFACE} -j MASQUERADE
+
+        # ---------------------------------------------------------------------
+        # LAN -> OpenVPN A
+        # ---------------------------------------------------------------------
+        iptables -C FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j ACCEPT
+
+        iptables -C FORWARD -i tun-a -s ${OVPN_A_REMOTE_SUBNET} -d ${LAN_SUBNET} -o ${LAN_IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -i tun-a -s ${OVPN_A_REMOTE_SUBNET} -d ${LAN_SUBNET} -o ${LAN_IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+        iptables -t nat -C POSTROUTING -s ${LAN_SUBNET} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j MASQUERADE 2>/dev/null || \
+          iptables -t nat -A POSTROUTING -s ${LAN_SUBNET} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j MASQUERADE
+
+        # ---------------------------------------------------------------------
+        # LAN -> OpenVPN B
+        # ---------------------------------------------------------------------
+        iptables -C FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -i ${LAN_IFACE} -s ${LAN_SUBNET} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j ACCEPT
+
+        iptables -C FORWARD -i tun-b -s ${OVPN_B_REMOTE_SUBNET} -d ${LAN_SUBNET} -o ${LAN_IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+          iptables -A FORWARD -i tun-b -s ${OVPN_B_REMOTE_SUBNET} -d ${LAN_SUBNET} -o ${LAN_IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+        iptables -t nat -C POSTROUTING -s ${LAN_SUBNET} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j MASQUERADE 2>/dev/null || \
+          iptables -t nat -A POSTROUTING -s ${LAN_SUBNET} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j MASQUERADE
+
+        # ---------------------------------------------------------------------
+        # WireGuard -> LAN y redes remotas OpenVPN
+        # ---------------------------------------------------------------------
+        if ip link show wg0 >/dev/null 2>&1; then
+          iptables -C FORWARD -i wg0 -d ${LAN_SUBNET} -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -i wg0 -d ${LAN_SUBNET} -j ACCEPT
+
+          iptables -C FORWARD -o wg0 -s ${LAN_SUBNET} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -o wg0 -s ${LAN_SUBNET} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+          iptables -C FORWARD -i wg0 -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -i wg0 -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j ACCEPT
+
+          iptables -C FORWARD -i tun-a -s ${OVPN_A_REMOTE_SUBNET} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -i tun-a -s ${OVPN_A_REMOTE_SUBNET} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+          iptables -C FORWARD -i wg0 -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -i wg0 -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j ACCEPT
+
+          iptables -C FORWARD -i tun-b -s ${OVPN_B_REMOTE_SUBNET} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+            iptables -A FORWARD -i tun-b -s ${OVPN_B_REMOTE_SUBNET} -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+          iptables -t nat -C POSTROUTING -s ${WG_SUBNET_CIDR} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s ${WG_SUBNET_CIDR} -d ${OVPN_A_REMOTE_SUBNET} -o tun-a -j MASQUERADE
+
+          iptables -t nat -C POSTROUTING -s ${WG_SUBNET_CIDR} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s ${WG_SUBNET_CIDR} -d ${OVPN_B_REMOTE_SUBNET} -o tun-b -j MASQUERADE
+        fi
+
+        # Mantener el contenedor vivo una vez cargadas las reglas.
+        tail -f /dev/null
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "ip route | grep -q '${OVPN_A_REMOTE_SUBNET}' && ip route | grep -q '${OVPN_B_REMOTE_SUBNET}'",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+networks:
+  # Red bridge simple para servicios auxiliares.
+  # Se evita IPAM custom y direcciones fijas para facilitar migración entre hosts.
+  app-network:
+    driver: bridge
