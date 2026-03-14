@@ -182,6 +182,7 @@ services:
   # ---------------------------------------------------------------------------
   wireguard:
     <<: *common-service
+    init: false
     image: lscr.io/linuxserver/wireguard:latest
     container_name: wireguard
     network_mode: host
